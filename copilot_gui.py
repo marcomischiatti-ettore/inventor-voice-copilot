@@ -115,7 +115,9 @@ class InventorCopilotApp(ctk.CTk):
             self.tab_drawing_ui,
             log_callback=self.stampa_log,
             execute_drawing_callback=self.esegui_creazione_tavola,
-            populate_titleblock_callback=self.esegui_compilazione_cartiglio
+            populate_titleblock_callback=self.esegui_compilazione_cartiglio,
+            execute_exploded_callback=self.esegui_creazione_esploso,
+            open_balloon_editor_callback=self.apri_editor_pallinature
         )
         self.drawing_view.pack(fill="both", expand=True)
 
@@ -240,6 +242,103 @@ class InventorCopilotApp(ctk.CTk):
                     self.stampa_log(f"[ERRORE - Cartiglio] {res.get('errore')}")
             except Exception as e:
                 self.stampa_log(f"[ECCEZIONE Cartiglio] {e}")
+            finally:
+                pythoncom.CoUninitialize()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def esegui_creazione_esploso(self, config: dict):
+        self.stampa_log(
+            f"\n>>> AZIONE: Generazione Esploso Multipagina "
+            f"({config.get('formato_foglio')} {config.get('orientamento')}, "
+            f"Modalità={config.get('modalita_esplosione')}, Fattore={config.get('fattore_esplosione')})..."
+        )
+
+        def _worker():
+            pythoncom.CoInitialize()
+            try:
+                from commands.exploded_commands import crea_esploso_multipagina_da_assieme
+                res = crea_esploso_multipagina_da_assieme(
+                    formato_foglio=config.get("formato_foglio", "A3"),
+                    orientamento=config.get("orientamento", "Orizzontale"),
+                    fattore_esplosione=config.get("fattore_esplosione", 1.6),
+                    includi_sottogruppi=config.get("includi_sottogruppi", True),
+                    modalita_esplosione=config.get("modalita_esplosione", "assi"),
+                    esporta_pdf=config.get("esporta_pdf", True),
+                    esporta_distinta=config.get("esporta_distinta", True),
+                    test_mode=False,
+                )
+                if res.get("successo"):
+                    self.stampa_log(f"[OK - Esploso Multipagina]\n{res.get('dettagli')}")
+                    if config.get("apri_editor") and res.get("righe_distinta"):
+                        righe = res.get("righe_distinta", [])
+                        nome_idw = os.path.basename(res.get("idw_path") or "Esploso.idw")
+                        self.after(0, lambda r=righe, n=nome_idw: self._mostra_editor_pallinature(r, n))
+                else:
+                    self.stampa_log(f"[ERRORE - Esploso Multipagina] {res.get('errore')}")
+            except Exception as e:
+                self.stampa_log(f"[ECCEZIONE Esploso] {e}")
+            finally:
+                pythoncom.CoUninitialize()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def apri_editor_pallinature(self, righe_iniziali=None):
+        if righe_iniziali is not None:
+            self._mostra_editor_pallinature(righe_iniziali, "Esploso.idw")
+            return
+
+        self.stampa_log("\n>>> AZIONE: Lettura distinta dal disegno attivo per Editor Pallinature...")
+
+        def _worker():
+            pythoncom.CoInitialize()
+            try:
+                from commands.exploded_commands import leggi_distinta_tavola
+                res = leggi_distinta_tavola(test_mode=False)
+                if res.get("successo"):
+                    righe = res.get("righe", [])
+                    nome_dis = res.get("nome_disegno", "Tavola.idw")
+                    if not righe:
+                        self.stampa_log("[INFO - Editor Pallinature] Nessuna Distinta Componenti trovata nella tavola attiva.")
+                        return
+                    self.after(0, lambda r=righe, n=nome_dis: self._mostra_editor_pallinature(r, n))
+                else:
+                    self.stampa_log(f"[ERRORE - Editor Pallinature] {res.get('errore')}")
+            except Exception as e:
+                self.stampa_log(f"[ECCEZIONE Editor Pallinature] {e}")
+            finally:
+                pythoncom.CoUninitialize()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _mostra_editor_pallinature(self, righe, nome_disegno: str):
+        from ui.dialogs.balloon_editor_dialog import BalloonEditorDialog
+        BalloonEditorDialog(
+            self,
+            righe=righe,
+            nome_disegno=nome_disegno,
+            on_apply=self._esegui_aggiornamento_pallinature,
+        )
+
+    def _esegui_aggiornamento_pallinature(self, righe_modificate, rigenera_pdf: bool, rigenera_distinta: bool):
+        self.stampa_log("\n>>> AZIONE: Applicazione pallinature personalizzate su Inventor...")
+
+        def _worker():
+            pythoncom.CoInitialize()
+            try:
+                from commands.exploded_commands import applica_pallinature_personalizzate
+                res = applica_pallinature_personalizzate(
+                    righe_modificate=righe_modificate,
+                    esporta_pdf=rigenera_pdf,
+                    esporta_distinta=rigenera_distinta,
+                    test_mode=False,
+                )
+                if res.get("successo"):
+                    self.stampa_log(f"[OK - Pallinature Aggiornate]\n{res.get('dettagli')}")
+                else:
+                    self.stampa_log(f"[ERRORE - Pallinature] {res.get('errore')}")
+            except Exception as e:
+                self.stampa_log(f"[ECCEZIONE Aggiornamento Pallinature] {e}")
             finally:
                 pythoncom.CoUninitialize()
 

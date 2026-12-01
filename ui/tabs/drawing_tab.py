@@ -4,7 +4,9 @@ Scheda 'Messa in Tavola' per la gestione di disegni 2D (.idw / .dwg) da parti e 
 """
 
 import customtkinter as ctk
-from typing import Callable, Optional
+from typing import Any, Callable, Dict, Optional
+import customtkinter as ctk
+from ui.dialogs.exploded_view_dialog import ExplodedViewDialog
 from ui.dialogs.new_drawing_dialog import NewDrawingDialog
 
 class DrawingTab(ctk.CTkFrame):
@@ -13,13 +15,17 @@ class DrawingTab(ctk.CTkFrame):
         parent,
         log_callback: Callable[[str], None],
         execute_drawing_callback: Callable[[str, str, str, str], None],
-        populate_titleblock_callback: Optional[Callable[[], None]] = None
+        populate_titleblock_callback: Optional[Callable[[], None]] = None,
+        execute_exploded_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        open_balloon_editor_callback: Optional[Callable[[], None]] = None,
     ):
         super().__init__(parent, fg_color="transparent")
 
         self.log_callback = log_callback
         self.execute_drawing_callback = execute_drawing_callback
         self.populate_titleblock_callback = populate_titleblock_callback
+        self.execute_exploded_callback = execute_exploded_callback
+        self.open_balloon_editor_callback = open_balloon_editor_callback
 
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
@@ -81,7 +87,29 @@ class DrawingTab(ctk.CTkFrame):
             hover_color="#059669",
             command=self.compila_cartiglio_click
         )
-        self.btn_compila_cartiglio.pack(fill="x")
+        self.btn_compila_cartiglio.pack(fill="x", pady=(0, 6))
+
+        self.btn_esploso = ctk.CTkButton(
+            self.btn_box,
+            text="💥 Genera Esploso PDF + Distinta",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            height=34,
+            fg_color="#7c3aed",
+            hover_color="#6d28d9",
+            command=self.apri_dialog_esploso
+        )
+        self.btn_esploso.pack(fill="x", pady=(0, 6))
+
+        self.btn_editor_pallini = ctk.CTkButton(
+            self.btn_box,
+            text="🔢 Editor Pallinature (Esploso)",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            height=32,
+            fg_color="#0284c7",
+            hover_color="#0369a1",
+            command=self.apri_editor_pallinature_click
+        )
+        self.btn_editor_pallini.pack(fill="x")
 
         # 2. Informazioni & Dettagli Operativi
         self.info_frame = ctk.CTkFrame(self, corner_radius=12, fg_color="#1e1e2d")
@@ -97,11 +125,11 @@ class DrawingTab(ctk.CTkFrame):
         self.lbl_info_title.pack(anchor="w", padx=20, pady=(15, 10))
 
         features = [
-            ("📄 Supporto Formati Standard", "Generazione immediata fogli A2, A3 (default consigliato), A4 e A5."),
-            ("🔄 Orientamento Automatico", "Opzione rapida Orizzontale (Landscape) o Verticale (Portrait)."),
-            ("🏷️ Cartiglio Dinamico", "Rilevamento intelligente dei cartigli presenti nel modello/disegno aperto."),
-            ("🎯 Vista Base Frontale", "Centratura automatica al centro geometrico del foglio con rimozione linee nascoste."),
-            ("🔒 Transazione Sicura", "Creazione atomica: rollback automatico in caso di errore senza file orfani.")
+            ("💥 Esploso Multipagina Ricambi", "Foglio 1 Assieme Liv. 1 + Fogli 2..N per ogni sottogruppo su copie sicure .iam."),
+            ("📑 PDF Vettoriale + CSV/Excel", "Esporta un PDF multipagina e le tabelle distinta pronte per il gestionale Angeleri."),
+            ("🔢 Editor Pallinature Storiche", "Modifica i numeri pallino per riprendere esplosi vecchi (es. M1-0002) coi nuovi codici."),
+            ("📄 Supporto Formati & Cartiglio", "Fogli A2-A5 con bordo lineare e cartiglio aziendale Angeleri precompilato."),
+            ("🔒 Non Distruttivo", "Lavora su copie dedicate dell'assieme: i file 3D originali non vengono mai alterati.")
         ]
 
         for tit, desc in features:
@@ -129,9 +157,20 @@ class DrawingTab(ctk.CTkFrame):
     def apri_dialog_nuova_tavola(self):
         NewDrawingDialog(self.winfo_toplevel(), on_confirm=self._on_drawing_confirmed)
 
+    def apri_dialog_esploso(self):
+        ExplodedViewDialog(self.winfo_toplevel(), on_confirm=self._on_exploded_confirmed)
+
+    def apri_editor_pallinature_click(self):
+        if self.open_balloon_editor_callback:
+            self.open_balloon_editor_callback()
+
     def compila_cartiglio_click(self):
         if self.populate_titleblock_callback:
             self.populate_titleblock_callback()
+
+    def _on_exploded_confirmed(self, config: Dict[str, Any]):
+        if self.execute_exploded_callback:
+            self.execute_exploded_callback(config)
 
     def _on_drawing_confirmed(self, formato: str, orientamento: str, cartiglio: str, bordo: str = "Bordo di default"):
         if self.execute_drawing_callback:

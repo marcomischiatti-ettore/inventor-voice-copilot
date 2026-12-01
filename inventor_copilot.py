@@ -69,6 +69,9 @@ ROUTING_COMANDI = [
     # Sweep
     (r'(?:sweep|estrusione\s+lungo|guida)', "sweep_path"),
 
+    # Drawing Esploso (DEVE precedere drawing_create_from_active)
+    (r'(?:esplos[oi]|catalogo\s*ricambi|ricambi|distinta\s*esplos)', "drawing_exploded_view"),
+
     # Drawing (Messa in Tavola)
     (r'(?:tavola|disegno|messa\s+in\s+tavola|crea\s+disegno|\.idw|\.dwg)', "drawing_create_from_active"),
 
