@@ -118,6 +118,63 @@ def _cattura_camera_home(inv_app, doc):
         return None
 
 
+def _camera_per_sottoassieme(inv_app, cam_main, mat_mondo, sub_doc):
+    """
+    Calcola una Camera per `sub_doc` che riproduce esattamente lo stesso orientamento
+    3D che il sottoassieme ha all'interno dell'assieme principale nella vista Home.
+    """
+    if cam_main is None or mat_mondo is None:
+        return cam_main
+    try:
+        tg = inv_app.TransientGeometry
+        mat_inv = mat_mondo.Copy()
+        mat_inv.Invert()
+
+        eye_m = cam_main.Eye
+        tgt_m = cam_main.Target
+        dir_vec = tg.CreateVector(eye_m.X - tgt_m.X, eye_m.Y - tgt_m.Y, eye_m.Z - tgt_m.Z)
+        dir_vec.TransformBy(mat_inv)
+        if dir_vec.Length > 1e-6:
+            dir_vec.Normalize()
+
+        up_m = cam_main.UpVector
+        up_vec = tg.CreateVector(up_m.X, up_m.Y, up_m.Z)
+        up_vec.TransformBy(mat_inv)
+        if up_vec.Length > 1e-6:
+            up_vec.Normalize()
+
+        cx, cy, cz, dist_cam = 0.0, 0.0, 0.0, 100.0
+        try:
+            rb = sub_doc.ComponentDefinition.RangeBox
+            pmin, pmax = rb.MinPoint, rb.MaxPoint
+            cx = (pmin.X + pmax.X) * 0.5
+            cy = (pmin.Y + pmax.Y) * 0.5
+            cz = (pmin.Z + pmax.Z) * 0.5
+            diag = math.sqrt(
+                (pmax.X - pmin.X) ** 2 + (pmax.Y - pmin.Y) ** 2 + (pmax.Z - pmin.Z) ** 2
+            )
+            dist_cam = max(diag * 2.0, 20.0)
+        except Exception:
+            pass
+
+        tgt_local = tg.CreatePoint(cx, cy, cz)
+        eye_local = tg.CreatePoint(
+            cx + dir_vec.X * dist_cam,
+            cy + dir_vec.Y * dist_cam,
+            cz + dir_vec.Z * dist_cam,
+        )
+
+        cam_sub = inv_app.TransientObjects.CreateCamera()
+        cam_sub.Target = tgt_local
+        cam_sub.Eye = eye_local
+        cam_sub.UpVector = up_vec
+        cam_sub.Perspective = False
+        cam_sub.ApplyWithoutTransition()
+        return cam_sub
+    except Exception:
+        return cam_main
+
+
 def _separa_aabb_iterativo(
     boxes: List[Tuple[float, float, float, float, float, float]],
     anchored_idx: int,
@@ -264,7 +321,7 @@ def _calcola_traslazioni_esplosione(
         for i in range(n)
     ]
 
-    margin = max(0.02 * asm_diag, 0.5)
+    margin = max(0.05 * asm_diag, 2.0)
     extra = _separa_aabb_iterativo(moved_boxes, anchored_idx, (gx, gy, gz), margin=margin, max_iter=3)
 
     final_shifts = [
@@ -386,36 +443,60 @@ def _occ_primo_livello(occ):
     return cur
 
 
-def _punto_esterno_radiale(
-    tg,
-    sheet_w: float,
-    sheet_h: float,
+def _distribuisci_slot_perimetro(
+    n: int,
     cx: float,
     cy: float,
     vw: float,
     vh: float,
-    angolo: float,
-):
-    """Calcola un punto esterno lungo la semiretta ad angolo `angolo`, clampato ai margini del foglio."""
-    cos_a = math.cos(angolo)
-    sin_a = math.sin(angolo)
-    half_w = max(vw * 0.5, 2.0) + 1.8
-    half_h = max(vh * 0.5, 2.0) + 1.8
-
-    tx = half_w / abs(cos_a) if abs(cos_a) > 1e-4 else 1e9
-    ty = half_h / abs(sin_a) if abs(sin_a) > 1e-4 else 1e9
-    r = min(tx, ty)
-
-    px = min(max(cx + cos_a * r, 1.8), max(sheet_w - 1.8, 2.0))
-    py = min(max(cy + sin_a * r, 1.8), max(sheet_h - 1.8, 2.0))
-    return tg.CreatePoint2d(px, py)
-
-
-def aggiungi_pallinatura_automatica(inv_app, sheet, iso_view) -> int:
+    sheet_w: float,
+    sheet_h: float,
+    avail_w: Optional[float] = None,
+) -> List[Tuple[float, float]]:
     """
-    Scansiona direttamente le DrawingCurves della vista isometrica, risale all'occorrenza
-    di primo livello (compatibile con sottoassiemi .iam) e inserisce un pallino per ogni
-    voce unica di distinta, ordinato angolarmente attorno alla vista.
+    Genera `n` posizioni equidistanti lungo il perimetro rettangolare attorno alla vista,
+    ordinate per angolo crescente attorno a (cx, cy) per evitare incroci e sovrapposizioni.
+    """
+    if n <= 0:
+        return []
+
+    max_right = min(sheet_w - 1.8, (2.5 + avail_w + 1.5) if avail_w else (sheet_w - 1.8))
+    x0 = max(cx - vw * 0.5 - 1.8, 1.8)
+    x1 = max(min(cx + vw * 0.5 + 1.8, max_right), x0 + 2.0)
+    y0 = max(cy - vh * 0.5 - 1.8, 2.2)
+    y1 = max(min(cy + vh * 0.5 + 1.8, sheet_h - 1.8), y0 + 2.0)
+
+    w_rect = x1 - x0
+    h_rect = y1 - y0
+    perim = 2.0 * (w_rect + h_rect)
+
+    pts: List[Tuple[float, float]] = []
+    for k in range(n):
+        d = ((k + 0.5) / n) * perim
+        if d < w_rect:
+            px, py = x0 + d, y1
+        elif d < w_rect + h_rect:
+            px, py = x1, y1 - (d - w_rect)
+        elif d < 2.0 * w_rect + h_rect:
+            px, py = x1 - (d - (w_rect + h_rect)), y0
+        else:
+            px, py = x0, y0 + (d - (2.0 * w_rect + h_rect))
+        pts.append((px, py))
+
+    pts.sort(key=lambda p: math.atan2(p[1] - cy, p[0] - cx))
+    return pts
+
+
+def aggiungi_pallinatura_automatica(
+    inv_app,
+    sheet,
+    iso_view,
+    avail_w: Optional[float] = None,
+) -> int:
+    """
+    Scansiona le DrawingCurves della vista isometrica, sceglie per ogni occorrenza unica
+    di primo livello la curva più esterna (leader più corti) e distribuisce i pallini
+    equidistanti lungo il perimetro della vista in ordine angolare senza incroci.
     """
     if iso_view is None:
         return 0
@@ -428,8 +509,7 @@ def aggiungi_pallinatura_automatica(inv_app, sheet, iso_view) -> int:
     vw = max(getattr(iso_view, "Width", 10.0), 4.0)
     vh = max(getattr(iso_view, "Height", 10.0), 4.0)
 
-    candidati = []
-    visti_doc = set()
+    migliori_per_occ: Dict[str, Tuple[float, Any, Any]] = {}
 
     try:
         curves = iso_view.DrawingCurves
@@ -449,35 +529,41 @@ def aggiungi_pallinatura_automatica(inv_app, sheet, iso_view) -> int:
                 except Exception:
                     continue
 
-                if doc_key in visti_doc:
-                    continue
-
                 pt_2d = _punto_su_curva(curve)
                 if pt_2d is None:
                     continue
 
-                visti_doc.add(doc_key)
-                angolo = math.atan2(pt_2d.Y - cy, pt_2d.X - cx)
-                candidati.append((angolo, curve, pt_2d))
+                dist2 = (pt_2d.X - cx) ** 2 + (pt_2d.Y - cy) ** 2
+                prev = migliori_per_occ.get(doc_key)
+                if prev is None or dist2 > prev[0]:
+                    migliori_per_occ[doc_key] = (dist2, curve, pt_2d)
             except Exception:
                 continue
     except Exception:
         return 0
 
+    if not migliori_per_occ:
+        return 0
+
+    candidati = []
+    for _, curve, pt_2d in migliori_per_occ.values():
+        angolo = math.atan2(pt_2d.Y - cy, pt_2d.X - cx)
+        candidati.append((angolo, curve, pt_2d))
+
     candidati.sort(key=lambda item: item[0])
+    slots = _distribuisci_slot_perimetro(
+        len(candidati), cx, cy, vw, vh, sheet.Width, sheet.Height, avail_w=avail_w
+    )
 
     count = 0
-    for idx, (angolo, curve, pt_2d) in enumerate(candidati):
+    for (_, curve, pt_2d), (sx, sy) in zip(candidati, slots):
         try:
             try:
                 intent = sheet.CreateGeometryIntent(curve, pt_2d)
             except Exception:
                 intent = sheet.CreateGeometryIntent(curve)
 
-            # Leggero sfasamento angolare se due pallini cadono sullo stesso settore
-            angolo_adj = angolo + (idx % 3 - 1) * 0.04
-            pt_ext = _punto_esterno_radiale(tg, sheet.Width, sheet.Height, cx, cy, vw, vh, angolo_adj)
-
+            pt_ext = tg.CreatePoint2d(sx, sy)
             leader_pts = to.CreateObjectCollection()
             leader_pts.Add(pt_ext)
             leader_pts.Add(intent)
@@ -982,7 +1068,7 @@ def _popola_foglio_esploso(
         except Exception:
             pass
 
-        n_pallini = aggiungi_pallinatura_automatica(inv_app, sheet, iso_view)
+        n_pallini = aggiungi_pallinatura_automatica(inv_app, sheet, iso_view, avail_w=avail_w)
         scala_str = getattr(iso_view, "ScaleString", "1 : 1")
         compila_campi_cartiglio(
             sheet=sheet,
@@ -1089,27 +1175,45 @@ def crea_esploso_multipagina_da_assieme(
         inv_app, asm_doc, target_dir, fattore_esplosione=fattore_esplosione, modalita=modalita_esplosione
     )
 
-    # 2. Individua eventuali sottogruppi .iam unici di primo livello e relativa camera Home
+    # 2. Individua eventuali sottogruppi .iam unici (Livello 1 + eventuali annidati Livello 2)
+    #    mantenendo la matrice di trasformazione rispetto all'assieme principale per preservarne l'orientamento
     sottogruppi_docs = []
     home_cams_sub = []
     if includi_sottogruppi:
         visti_sub = set()
-        try:
-            occs = asm_doc.ComponentDefinition.Occurrences
-            for i in range(1, occs.Count + 1):
-                occ = occs.Item(i)
+
+        def _raccogli_sottogruppi(occs_col, mat_parent, depth: int):
+            if depth > 2:
+                return
+            for i in range(1, occs_col.Count + 1):
+                occ = occs_col.Item(i)
                 try:
                     if not occ.Visible or occ.Suppressed:
                         continue
                     sub_doc = occ.Definition.Document
-                    if sub_doc.DocumentType == kAssemblyDocumentObject:
-                        sub_key = sub_doc.FullFileName.lower()
-                        if sub_key not in visti_sub:
-                            visti_sub.add(sub_key)
-                            sottogruppi_docs.append(sub_doc)
-                            home_cams_sub.append(_cattura_camera_home(inv_app, sub_doc))
+                    if sub_doc.DocumentType != kAssemblyDocumentObject:
+                        continue
+
+                    mat_occ = occ.Transformation.Copy()
+                    if mat_parent is not None:
+                        mat_world = mat_parent.Copy()
+                        mat_world.TransformBy(mat_occ)
+                    else:
+                        mat_world = mat_occ
+
+                    sub_key = sub_doc.FullFileName.lower()
+                    if sub_key not in visti_sub:
+                        visti_sub.add(sub_key)
+                        sottogruppi_docs.append(sub_doc)
+                        home_cams_sub.append(
+                            _camera_per_sottoassieme(inv_app, home_cam_main, mat_world, sub_doc)
+                        )
+                    _raccogli_sottogruppi(occ.SubOccurrences, mat_world, depth + 1)
                 except Exception:
                     continue
+
+        try:
+            _raccogli_sottogruppi(asm_doc.ComponentDefinition.Occurrences, None, 1)
         except Exception:
             pass
 
