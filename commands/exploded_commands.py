@@ -32,6 +32,7 @@ from commands.drawing_commands import (
 # ViewOrientationTypeEnum
 kIsoTopRightViewOrientation = 10759
 kIsoTopLeftViewOrientation = 10760
+kArbitraryViewOrientation = 10763
 
 # DrawingViewStyleEnum
 kHiddenLineRemovedDrawingViewStyle = 32258
@@ -51,24 +52,6 @@ def _nome_file_sicuro(nome: str, max_len: int = 40) -> str:
     """Restituisce un nome sicuro per file e fogli Inventor."""
     pulito = "".join(c if c.isalnum() or c in ("-", "_", " ") else "_" for c in str(nome)).strip()
     return (pulito or "Gruppo")[:max_len]
-
-
-def _estrai_centro_e_diagonale(occ) -> Optional[Tuple[Tuple[float, float, float], float]]:
-    """Calcola centro (x, y, z) e diagonale di ingombro di una ComponentOccurrence."""
-    try:
-        rb = occ.RangeBox
-        pmin = rb.MinPoint
-        pmax = rb.MaxPoint
-        cx = (pmin.X + pmax.X) * 0.5
-        cy = (pmin.Y + pmax.Y) * 0.5
-        cz = (pmin.Z + pmax.Z) * 0.5
-        dx = pmax.X - pmin.X
-        dy = pmax.Y - pmin.Y
-        dz = pmax.Z - pmin.Z
-        diag = math.sqrt(dx * dx + dy * dy + dz * dz)
-        return (cx, cy, cz), diag
-    except Exception:
-        return None
 
 
 def _sopprimi_vincoli_copia(asm_def) -> None:
@@ -91,6 +74,210 @@ def _sopprimi_vincoli_copia(asm_def) -> None:
         pass
 
 
+def _cattura_camera_home(inv_app, doc):
+    """
+    Cattura l'oggetto Camera corrispondente alla vista 'Casa' (Home ViewCube) del documento 3D.
+    Ritorna la Camera configurata oppure None se non disponibile.
+    """
+    if doc is None:
+        return None
+    v = None
+    created_temp = False
+    try:
+        if doc.Views.Count > 0:
+            v = doc.Views.Item(1)
+        else:
+            v = doc.Views.Add()
+            created_temp = True
+            v.Activate()
+
+        v.GoHome()
+        v.Fit()
+        cam_src = v.Camera
+        try:
+            cam_copy = inv_app.TransientObjects.CreateCamera()
+            cam_copy.Eye = cam_src.Eye
+            cam_copy.Target = cam_src.Target
+            cam_copy.UpVector = cam_src.UpVector
+            cam_copy.Perspective = False
+            cam_copy.ApplyWithoutTransition()
+            if created_temp:
+                try:
+                    v.Close()
+                except Exception:
+                    pass
+            return cam_copy
+        except Exception:
+            return cam_src
+    except Exception:
+        if created_temp and v is not None:
+            try:
+                v.Close()
+            except Exception:
+                pass
+        return None
+
+
+def _separa_aabb_iterativo(
+    boxes: List[Tuple[float, float, float, float, float, float]],
+    anchored_idx: int,
+    center: Tuple[float, float, float],
+    margin: float,
+    max_iter: int = 3,
+) -> List[Tuple[float, float, float]]:
+    """
+    Separa iterativamente eventuali bounding box AABB ancora sovrapposti spingendoli
+    lungo l'asse di penetrazione minima verso l'esterno rispetto al centro globale.
+    Restituisce gli offset aggiuntivi (dx, dy, dz) per ciascun box.
+    """
+    n = len(boxes)
+    offsets = [[0.0, 0.0, 0.0] for _ in range(n)]
+    cur = [list(b) for b in boxes]
+    gx, gy, gz = center
+
+    for _ in range(max_iter):
+        changed = False
+        for i in range(n):
+            for j in range(i + 1, n):
+                bi, bj = cur[i], cur[j]
+                ox = min(bi[3], bj[3]) - max(bi[0], bj[0]) + margin
+                oy = min(bi[4], bj[4]) - max(bi[1], bj[1]) + margin
+                oz = min(bi[5], bj[5]) - max(bi[2], bj[2]) + margin
+                if ox <= 0.0 or oy <= 0.0 or oz <= 0.0:
+                    continue
+
+                overlaps = [(ox, 0), (oy, 1), (oz, 2)]
+                overlap, axis = min(overlaps, key=lambda x: x[0])
+
+                ci = (bi[axis] + bi[axis + 3]) * 0.5
+                cj = (bj[axis] + bj[axis + 3]) * 0.5
+                g_ax = (gx, gy, gz)[axis]
+
+                # Determina il verso che preserva l'ordine lungo l'asse
+                dir_ij = 1.0 if cj >= ci else -1.0
+                if abs(cj - ci) < 1e-6:
+                    dir_ij = 1.0 if (cj - g_ax) >= 0 else -1.0
+
+                if i == anchored_idx:
+                    move_i, move_j = 0.0, dir_ij * overlap
+                elif j == anchored_idx:
+                    move_i, move_j = -dir_ij * overlap, 0.0
+                else:
+                    move_i, move_j = -0.5 * dir_ij * overlap, 0.5 * dir_ij * overlap
+
+                if move_i != 0.0:
+                    cur[i][axis] += move_i
+                    cur[i][axis + 3] += move_i
+                    offsets[i][axis] += move_i
+                    changed = True
+                if move_j != 0.0:
+                    cur[j][axis] += move_j
+                    cur[j][axis + 3] += move_j
+                    offsets[j][axis] += move_j
+                    changed = True
+
+        if not changed:
+            break
+
+    return [tuple(o) for o in offsets]
+
+
+def _calcola_traslazioni_esplosione(
+    boxes: List[Tuple[float, float, float, float, float, float]],
+    modalita: str = "assi",
+    fattore_esplosione: float = 1.6,
+) -> Tuple[int, List[Tuple[float, float, float]]]:
+    """
+    Calcola in modo deterministico l'indice dell'occorrenza ancorata e le traslazioni
+    (tx, ty, tz) per ciascun AABB mantenendo l'ordine spaziale 3D senza incroci.
+    """
+    n = len(boxes)
+    if n <= 1:
+        return 0, [(0.0, 0.0, 0.0) for _ in range(n)]
+
+    gxmin = min(b[0] for b in boxes)
+    gymin = min(b[1] for b in boxes)
+    gzmin = min(b[2] for b in boxes)
+    gxmax = max(b[3] for b in boxes)
+    gymax = max(b[4] for b in boxes)
+    gzmax = max(b[5] for b in boxes)
+
+    gx = (gxmin + gxmax) * 0.5
+    gy = (gymin + gymax) * 0.5
+    gz = (gzmin + gzmax) * 0.5
+    asm_diag = math.sqrt((gxmax - gxmin) ** 2 + (gymax - gymin) ** 2 + (gzmax - gzmin) ** 2)
+
+    centri = []
+    diags = []
+    for b in boxes:
+        cx = (b[0] + b[3]) * 0.5
+        cy = (b[1] + b[4]) * 0.5
+        cz = (b[2] + b[5]) * 0.5
+        d = math.sqrt((b[3] - b[0]) ** 2 + (b[4] - b[1]) ** 2 + (b[5] - b[2]) ** 2)
+        centri.append((cx, cy, cz))
+        diags.append(d)
+
+    anchored_idx = min(
+        range(n),
+        key=lambda i: (
+            (centri[i][0] - gx) ** 2 + (centri[i][1] - gy) ** 2 + (centri[i][2] - gz) ** 2
+        ) / max(diags[i], 0.1),
+    )
+
+    k_esp = max(float(fattore_esplosione) - 1.0, 0.2)
+    base_shifts: List[List[float]] = []
+
+    for i in range(n):
+        if i == anchored_idx:
+            base_shifts.append([0.0, 0.0, 0.0])
+            continue
+
+        cx, cy, cz = centri[i]
+        vx, vy, vz = cx - gx, cy - gy, cz - gz
+        dist = math.sqrt(vx * vx + vy * vy + vz * vz)
+
+        if dist < 1e-3:
+            segno_z = 1.0 if (i % 2 == 0) else -1.0
+            step_z = ((i // 2) + 1) * 0.12 * max(asm_diag, 1.0) * k_esp
+            base_shifts.append([0.0, 0.0, segno_z * step_z])
+        elif modalita == "radiale":
+            base_shifts.append([vx * k_esp, vy * k_esp, vz * k_esp])
+        else:
+            ax, ay, az = abs(vx), abs(vy), abs(vz)
+            k_sec = 0.35 * k_esp
+            if ax >= ay and ax >= az:
+                base_shifts.append([vx * k_esp, vy * k_sec, vz * k_sec])
+            elif ay >= ax and ay >= az:
+                base_shifts.append([vx * k_sec, vy * k_esp, vz * k_sec])
+            else:
+                base_shifts.append([vx * k_sec, vy * k_sec, vz * k_esp])
+
+    moved_boxes = [
+        (
+            boxes[i][0] + base_shifts[i][0],
+            boxes[i][1] + base_shifts[i][1],
+            boxes[i][2] + base_shifts[i][2],
+            boxes[i][3] + base_shifts[i][0],
+            boxes[i][4] + base_shifts[i][1],
+            boxes[i][5] + base_shifts[i][2],
+        )
+        for i in range(n)
+    ]
+
+    margin = max(0.02 * asm_diag, 0.5)
+    extra = _separa_aabb_iterativo(moved_boxes, anchored_idx, (gx, gy, gz), margin=margin, max_iter=3)
+
+    final_shifts = [
+        (
+            base_shifts[i][0] + extra[i][0],
+            base_shifts[i][1] + extra[i][1],
+            base_shifts[i][2] + extra[i][2],
+        )
+        for i in range(n)
+    ]
+    return anchored_idx, final_shifts
+
+
 def esplodi_assieme_copia(
     inv_app,
     asm_doc,
@@ -100,7 +287,8 @@ def esplodi_assieme_copia(
 ) -> str:
     """
     Salva una copia non distruttiva '<Nome>_ESPLOSO.iam' in output_dir e trasla
-    le occorrenze di primo livello verso l'esterno lungo gli assi o radialmente.
+    le occorrenze di primo livello verso l'esterno lungo gli assi o radialmente
+    preservando l'ordine spaziale ed evitando sovrapposizioni tra bounding box.
     """
     os.makedirs(output_dir, exist_ok=True)
     base_name = os.path.splitext(getattr(asm_doc, "DisplayName", "Assieme"))[0]
@@ -114,90 +302,46 @@ def esplodi_assieme_copia(
         _sopprimi_vincoli_copia(asm_def)
 
         occs = asm_def.Occurrences
-        dati_occs = []
+        valid_occs = []
+        boxes: List[Tuple[float, float, float, float, float, float]] = []
         for i in range(1, occs.Count + 1):
             occ = occs.Item(i)
             try:
                 if not occ.Visible or occ.Suppressed:
                     continue
+                rb = occ.RangeBox
+                pmin, pmax = rb.MinPoint, rb.MaxPoint
+                boxes.append((pmin.X, pmin.Y, pmin.Z, pmax.X, pmax.Y, pmax.Z))
+                valid_occs.append(occ)
             except Exception:
                 continue
-            info = _estrai_centro_e_diagonale(occ)
-            if info is not None:
-                dati_occs.append((occ, info[0], info[1]))
 
-        if len(dati_occs) > 1:
-            # Centro geometrico globale dell'assieme
-            gx = sum(d[1][0] for d in dati_occs) / len(dati_occs)
-            gy = sum(d[1][1] for d in dati_occs) / len(dati_occs)
-            gz = sum(d[1][2] for d in dati_occs) / len(dati_occs)
-
-            # Individua l'occorrenza più centrale / grande da mantenere ancorata
-            ancora = min(
-                dati_occs,
-                key=lambda d: (
-                    (d[1][0] - gx) ** 2 + (d[1][1] - gy) ** 2 + (d[1][2] - gz) ** 2
-                ) / max(d[2], 0.1),
-            )[0]
-
+        if len(valid_occs) > 1:
+            anchored_idx, shifts = _calcola_traslazioni_esplosione(
+                boxes, modalita=modalita, fattore_esplosione=fattore_esplosione
+            )
             tg = inv_app.TransientGeometry
-            k_esp = max(float(fattore_esplosione) - 1.0, 0.2)
 
-            for idx, (occ, (cx, cy, cz), diag) in enumerate(dati_occs):
+            for idx, occ in enumerate(valid_occs):
                 try:
                     occ.Grounded = False
                 except Exception:
                     pass
 
-                if occ == ancora:
+                if idx != anchored_idx:
+                    tx, ty, tz = shifts[idx]
                     try:
-                        occ.Grounded = True
+                        mat = occ.Transformation
+                        vec_attuale = mat.Translation
+                        nuovo_vec = tg.CreateVector(
+                            vec_attuale.X + tx,
+                            vec_attuale.Y + ty,
+                            vec_attuale.Z + tz,
+                        )
+                        mat.SetTranslation(nuovo_vec)
+                        occ.Transformation = mat
                     except Exception:
                         pass
-                    continue
-
-                vx, vy, vz = cx - gx, cy - gy, cz - gz
-                dist = math.sqrt(vx * vx + vy * vy + vz * vz)
-
-                if dist < 1e-4:
-                    # Componenti concentrici: distribuisci lungo un asse alternato
-                    asse = idx % 3
-                    vx = 1.0 if asse == 0 else 0.0
-                    vy = 1.0 if asse == 1 else 0.0
-                    vz = 1.0 if asse == 2 else 0.0
-                    dist = 1.0
-
-                step_extra = max(diag * 0.35 * k_esp, 1.5)
-                if modalita == "radiale":
-                    tx = vx * k_esp + (vx / dist) * step_extra
-                    ty = vy * k_esp + (vy / dist) * step_extra
-                    tz = vz * k_esp + (vz / dist) * step_extra
-                else:
-                    # Esplosione pulita lungo l'asse cartesiano dominante
-                    ax, ay, az = abs(vx), abs(vy), abs(vz)
-                    tx = ty = tz = 0.0
-                    if ax >= ay and ax >= az:
-                        segno = 1.0 if vx >= 0 else -1.0
-                        tx = vx * k_esp + segno * step_extra
-                    elif ay >= ax and ay >= az:
-                        segno = 1.0 if vy >= 0 else -1.0
-                        ty = vy * k_esp + segno * step_extra
-                    else:
-                        segno = 1.0 if vz >= 0 else -1.0
-                        tz = vz * k_esp + segno * step_extra
-
-                try:
-                    mat = occ.Transformation
-                    vec_attuale = mat.Translation
-                    nuovo_vec = tg.CreateVector(
-                        vec_attuale.X + tx,
-                        vec_attuale.Y + ty,
-                        vec_attuale.Z + tz,
-                    )
-                    mat.SetTranslation(nuovo_vec)
-                    occ.Transformation = mat
-                except Exception:
-                    pass
 
                 try:
                     occ.Grounded = True
@@ -215,72 +359,125 @@ def esplodi_assieme_copia(
     return copy_path
 
 
-def _punto_perimetro_pallino(tg, iso_view, idx: int, tot: int):
-    """Calcola un punto esterno ordinato lungo il perimetro della vista isometrica."""
-    cx = iso_view.Center.X
-    cy = iso_view.Center.Y
-    vw = max(getattr(iso_view, "Width", 10.0), 4.0)
-    vh = max(getattr(iso_view, "Height", 10.0), 4.0)
-    margine = 1.8
+def _punto_su_curva(curve):
+    """Restituisce un Point2d valido su una DrawingCurve (inclusi archi/ellissi/spline)."""
+    for attr in ("MidPoint", "StartPoint", "EndPoint", "CenterPoint"):
+        try:
+            pt = getattr(curve, attr, None)
+            if pt is not None:
+                _ = pt.X, pt.Y
+                return pt
+        except Exception:
+            continue
+    return None
 
-    lato = idx % 4
-    passo = (idx // 4) / max(tot / 4.0, 1.0) - 0.45
-    if lato == 0:  # Destra
-        return tg.CreatePoint2d(cx + vw * 0.5 + margine, cy + passo * vh * 0.8)
-    if lato == 1:  # Sinistra
-        return tg.CreatePoint2d(cx - vw * 0.5 - margine, cy + passo * vh * 0.8)
-    if lato == 2:  # Alto
-        return tg.CreatePoint2d(cx + passo * vw * 0.8, cy + vh * 0.5 + margine)
-    # Basso
-    return tg.CreatePoint2d(cx + passo * vw * 0.8, cy - vh * 0.5 - margine)
+
+def _occ_primo_livello(occ):
+    """Risale la gerarchia ParentOccurrence fino all'occorrenza di primo livello."""
+    cur = occ
+    for _ in range(25):
+        try:
+            parent = getattr(cur, "ParentOccurrence", None)
+            if parent is None:
+                break
+            cur = parent
+        except Exception:
+            break
+    return cur
+
+
+def _punto_esterno_radiale(
+    tg,
+    sheet_w: float,
+    sheet_h: float,
+    cx: float,
+    cy: float,
+    vw: float,
+    vh: float,
+    angolo: float,
+):
+    """Calcola un punto esterno lungo la semiretta ad angolo `angolo`, clampato ai margini del foglio."""
+    cos_a = math.cos(angolo)
+    sin_a = math.sin(angolo)
+    half_w = max(vw * 0.5, 2.0) + 1.8
+    half_h = max(vh * 0.5, 2.0) + 1.8
+
+    tx = half_w / abs(cos_a) if abs(cos_a) > 1e-4 else 1e9
+    ty = half_h / abs(sin_a) if abs(sin_a) > 1e-4 else 1e9
+    r = min(tx, ty)
+
+    px = min(max(cx + cos_a * r, 1.8), max(sheet_w - 1.8, 2.0))
+    py = min(max(cy + sin_a * r, 1.8), max(sheet_h - 1.8, 2.0))
+    return tg.CreatePoint2d(px, py)
 
 
 def aggiungi_pallinatura_automatica(inv_app, sheet, iso_view) -> int:
     """
-    Aggiunge un pallino per ciascuna occorrenza unica di primo livello visibile nella vista,
-    distribuendo i leader attorno alla vista per ridurre le sovrapposizioni.
+    Scansiona direttamente le DrawingCurves della vista isometrica, risale all'occorrenza
+    di primo livello (compatibile con sottoassiemi .iam) e inserisce un pallino per ogni
+    voce unica di distinta, ordinato angolarmente attorno alla vista.
     """
     if iso_view is None:
-        return 0
-
-    try:
-        ref_doc = iso_view.ReferencedDocumentDescriptor.ReferencedDocument
-        occs = ref_doc.ComponentDefinition.Occurrences
-    except Exception:
         return 0
 
     tg = inv_app.TransientGeometry
     to = inv_app.TransientObjects
 
-    occorrenze_valide = []
+    cx = getattr(getattr(iso_view, "Center", None), "X", sheet.Width * 0.35)
+    cy = getattr(getattr(iso_view, "Center", None), "Y", sheet.Height * 0.50)
+    vw = max(getattr(iso_view, "Width", 10.0), 4.0)
+    vh = max(getattr(iso_view, "Height", 10.0), 4.0)
+
+    candidati = []
     visti_doc = set()
-    for i in range(1, occs.Count + 1):
-        occ = occs.Item(i)
-        try:
-            if not occ.Visible or occ.Suppressed:
+
+    try:
+        curves = iso_view.DrawingCurves
+        for c_idx in range(1, curves.Count + 1):
+            try:
+                curve = curves.Item(c_idx)
+                mg = getattr(curve, "ModelGeometry", None)
+                occ = getattr(mg, "ContainingOccurrence", None) if mg is not None else None
+                if occ is None:
+                    continue
+
+                top_occ = _occ_primo_livello(occ)
+                try:
+                    if not top_occ.Visible or top_occ.Suppressed:
+                        continue
+                    doc_key = top_occ.Definition.Document.FullFileName.lower()
+                except Exception:
+                    continue
+
+                if doc_key in visti_doc:
+                    continue
+
+                pt_2d = _punto_su_curva(curve)
+                if pt_2d is None:
+                    continue
+
+                visti_doc.add(doc_key)
+                angolo = math.atan2(pt_2d.Y - cy, pt_2d.X - cx)
+                candidati.append((angolo, curve, pt_2d))
+            except Exception:
                 continue
-            doc_key = occ.Definition.Document.FullFileName.lower()
-            if doc_key in visti_doc:
-                continue
-            visti_doc.add(doc_key)
-            occorrenze_valide.append(occ)
-        except Exception:
-            continue
+    except Exception:
+        return 0
+
+    candidati.sort(key=lambda item: item[0])
 
     count = 0
-    tot = max(len(occorrenze_valide), 1)
-    for idx, occ in enumerate(occorrenze_valide):
+    for idx, (angolo, curve, pt_2d) in enumerate(candidati):
         try:
-            curves = iso_view.DrawingCurves(occ)
-            if curves.Count == 0:
-                continue
-            curve = curves.Item(1)
             try:
-                intent = sheet.CreateGeometryIntent(curve)
+                intent = sheet.CreateGeometryIntent(curve, pt_2d)
             except Exception:
-                intent = sheet.CreateGeometryIntent(curve, getattr(curve, "MidPoint", None))
+                intent = sheet.CreateGeometryIntent(curve)
 
-            pt_ext = _punto_perimetro_pallino(tg, iso_view, idx, tot)
+            # Leggero sfasamento angolare se due pallini cadono sullo stesso settore
+            angolo_adj = angolo + (idx % 3 - 1) * 0.04
+            pt_ext = _punto_esterno_radiale(tg, sheet.Width, sheet.Height, cx, cy, vw, vh, angolo_adj)
+
             leader_pts = to.CreateObjectCollection()
             leader_pts.Add(pt_ext)
             leader_pts.Add(intent)
@@ -648,15 +845,13 @@ def applica_pallinature_personalizzate(
         return {"successo": False, "errore": f"Errore durante l'aggiornamento pallinature: {e}"}
 
 
-def _configura_foglio_e_cartiglio(
+def _prepara_foglio_base(
     draw_doc,
     sheet,
-    model_doc,
     formato_foglio: str,
     orientamento: str,
-    scala_str: str,
 ) -> None:
-    """Applica formato, orientamento, bordo lineare, cartiglio Angeleri e compilazione campi."""
+    """Configura formato, orientamento, bordo lineare e cartiglio PRIMA di misurare sheet.Width/Height."""
     sheet_size_enum = MAPPA_FORMATI_FOGLIO.get(formato_foglio.upper(), kA3DrawingSheetSize)
     orientation_enum = MAPPA_ORIENTAMENTO.get(orientamento, kLandscapePageOrientation)
 
@@ -709,14 +904,6 @@ def _configura_foglio_e_cartiglio(
             except Exception:
                 pass
 
-    compila_campi_cartiglio(
-        sheet=sheet,
-        draw_doc=draw_doc,
-        model_doc=model_doc,
-        formato_foglio=formato_foglio,
-        scala_str=scala_str,
-    )
-
 
 def _popola_foglio_esploso(
     inv_app,
@@ -726,48 +913,84 @@ def _popola_foglio_esploso(
     formato_foglio: str,
     orientamento: str,
     livello_parts_list: int = kStructured,
+    home_camera=None,
 ) -> Tuple[List[Dict[str, Any]], int]:
     """
-    Inserisce vista isometrica auto-scalata dell'assieme esploso, Distinta Componenti (PartsList),
-    pallinatura automatica e cartiglio compilato su un singolo foglio.
+    Prepara il foglio, inserisce vista isometrica con orientamento Home dell'assieme esploso,
+    inserisce la Distinta Componenti (PartsList) misurandone la larghezza, calcola la scala
+    ottimale senza limite artificiale, ricentra la vista e applica la pallinatura automatica.
     """
+    _prepara_foglio_base(draw_doc, sheet, formato_foglio, orientamento)
+
     exp_doc = inv_app.Documents.Open(exploded_iam_path, False)
     try:
         tg = inv_app.TransientGeometry
         w, h = sheet.Width, sheet.Height
-        pos_iso = tg.CreatePoint2d(w * 0.38, h * 0.50)
+        pos_iso = tg.CreatePoint2d(w * 0.35, h * 0.50)
 
-        iso_view = sheet.DrawingViews.AddBaseView(
-            exp_doc,
-            pos_iso,
-            1.0,
-            kIsoTopLeftViewOrientation,
-            kHiddenLineRemovedDrawingViewStyle,
-        )
-
-        # Auto-scaling per far stare comodamente la vista lasciando spazio a destra per la distinta
-        vw = max(getattr(iso_view, "Width", 1.0), 0.1)
-        vh = max(getattr(iso_view, "Height", 1.0), 0.1)
-        target_w = w * 0.52
-        target_h = h * 0.68
-        scala_fit = min(target_w / vw, target_h / vh)
-        if scala_fit > 0:
-            # Arrotonda a una scala pulita se possibile oppure imposta diretta
-            iso_view.Scale = round(min(max(scala_fit, 0.05), 2.0), 3)
-
-        # Inserimento PartsList in alto a destra
-        pos_list = tg.CreatePoint2d(w - 1.5, h - 1.5)
-        try:
-            sheet.PartsLists.Add(iso_view, pos_list, livello_parts_list)
-        except Exception:
+        iso_view = None
+        if home_camera is not None:
             try:
-                sheet.PartsLists.Add(iso_view, pos_list)
+                iso_view = sheet.DrawingViews.AddBaseView(
+                    exp_doc,
+                    pos_iso,
+                    1.0,
+                    kArbitraryViewOrientation,
+                    kHiddenLineRemovedDrawingViewStyle,
+                    "",
+                    home_camera,
+                )
+            except Exception:
+                iso_view = None
+
+        if iso_view is None:
+            iso_view = sheet.DrawingViews.AddBaseView(
+                exp_doc,
+                pos_iso,
+                1.0,
+                kIsoTopRightViewOrientation,
+                kHiddenLineRemovedDrawingViewStyle,
+            )
+
+        # Inserimento PartsList in alto a destra e misura larghezza reale
+        pos_list = tg.CreatePoint2d(w - 1.5, h - 1.5)
+        pl_w = 13.0
+        try:
+            try:
+                pl = sheet.PartsLists.Add(iso_view, pos_list, livello_parts_list)
+            except Exception:
+                pl = sheet.PartsLists.Add(iso_view, pos_list)
+            try:
+                rb = pl.RangeBox
+                pl_w = max(abs(rb.MaxPoint.X - rb.MinPoint.X), 8.0)
             except Exception:
                 pass
+        except Exception:
+            pass
+
+        # Calcola area utile a sinistra della distinta e scala senza limite artificiale 0.05
+        vw = max(getattr(iso_view, "Width", 1.0), 0.01)
+        vh = max(getattr(iso_view, "Height", 1.0), 0.01)
+        avail_w = max(w - pl_w - 5.5, w * 0.42)
+        avail_h = max(h - 6.0, h * 0.58)
+        scala_fit = min(avail_w / vw, avail_h / vh) * 0.82
+        if scala_fit > 0:
+            iso_view.Scale = round(min(max(scala_fit, 0.002), 2.0), 4)
+
+        try:
+            iso_view.Position = tg.CreatePoint2d(2.5 + avail_w * 0.5, 2.5 + avail_h * 0.5)
+        except Exception:
+            pass
 
         n_pallini = aggiungi_pallinatura_automatica(inv_app, sheet, iso_view)
         scala_str = getattr(iso_view, "ScaleString", "1 : 1")
-        _configura_foglio_e_cartiglio(draw_doc, sheet, exp_doc, formato_foglio, orientamento, scala_str)
+        compila_campi_cartiglio(
+            sheet=sheet,
+            draw_doc=draw_doc,
+            model_doc=exp_doc,
+            formato_foglio=formato_foglio,
+            scala_str=scala_str,
+        )
         righe = _estrai_righe_parts_list_foglio(sheet)
         return righe, n_pallini
     finally:
@@ -860,13 +1083,15 @@ def crea_esploso_multipagina_da_assieme(
     target_dir = output_dir or os.path.join(asm_dir, f"Esplosi_{_nome_file_sicuro(base_asm, 40)}")
     os.makedirs(target_dir, exist_ok=True)
 
-    # 1. Esplosione copia Assieme Principale
+    # 1. Cattura camera Home dell'assieme aperto ed esplode la copia principale
+    home_cam_main = _cattura_camera_home(inv_app, asm_doc)
     exp_main_path = esplodi_assieme_copia(
         inv_app, asm_doc, target_dir, fattore_esplosione=fattore_esplosione, modalita=modalita_esplosione
     )
 
-    # 2. Individua eventuali sottogruppi .iam unici di primo livello
+    # 2. Individua eventuali sottogruppi .iam unici di primo livello e relativa camera Home
     sottogruppi_docs = []
+    home_cams_sub = []
     if includi_sottogruppi:
         visti_sub = set()
         try:
@@ -882,6 +1107,7 @@ def crea_esploso_multipagina_da_assieme(
                         if sub_key not in visti_sub:
                             visti_sub.add(sub_key)
                             sottogruppi_docs.append(sub_doc)
+                            home_cams_sub.append(_cattura_camera_home(inv_app, sub_doc))
                 except Exception:
                     continue
         except Exception:
@@ -902,7 +1128,14 @@ def crea_esploso_multipagina_da_assieme(
             pass
 
         r1, p1 = _popola_foglio_esploso(
-            inv_app, draw_doc, sheet1, exp_main_path, formato_foglio, orientamento, kStructured
+            inv_app,
+            draw_doc,
+            sheet1,
+            exp_main_path,
+            formato_foglio,
+            orientamento,
+            kStructured,
+            home_camera=home_cam_main,
         )
         righe_totali.extend(r1)
         tot_pallini += p1
@@ -922,8 +1155,16 @@ def crea_esploso_multipagina_da_assieme(
             except Exception:
                 new_sheet = draw_doc.Sheets.Add(sheet_size_enum, orientation_enum)
 
+            cam_sub = home_cams_sub[idx_sub - 1] if (idx_sub - 1) < len(home_cams_sub) else home_cam_main
             r_sub, p_sub = _popola_foglio_esploso(
-                inv_app, draw_doc, new_sheet, exp_sub_path, formato_foglio, orientamento, kPartsOnly
+                inv_app,
+                draw_doc,
+                new_sheet,
+                exp_sub_path,
+                formato_foglio,
+                orientamento,
+                kPartsOnly,
+                home_camera=cam_sub,
             )
             righe_totali.extend(r_sub)
             tot_pallini += p_sub
