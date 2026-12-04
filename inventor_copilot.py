@@ -75,6 +75,9 @@ ROUTING_COMANDI = [
     # Drawing (Messa in Tavola)
     (r'(?:tavola|disegno|messa\s+in\s+tavola|crea\s+disegno|\.idw|\.dwg)', "drawing_create_from_active"),
 
+    # iProperties Personalizzate Batch su SelectSet (Aspetto, Colore, Fornitore, Tipologia, ecc.)
+    (r'(?:imposta|assegna|metti|aggiorna|scrivi|ipropert).*?(?:aspetto|colore|fornitore|tipologia|commercio|unitario|codice_ex|codice\s*int|formato)|(?:aspetto|colore|fornitore|tipologia|commercio|unitario|codice_ex)\s*[:=]?\s*\S+', "iproperties_batch"),
+
     # Compilazione Cartiglio
     (r'(?:compila|compilalo|compilare|popola\s*cartiglio|aggiorna\s*cartiglio|cartiglio)', "drawing_populate_titleblock")
 ]
