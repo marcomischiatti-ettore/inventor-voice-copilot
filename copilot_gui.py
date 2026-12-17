@@ -117,7 +117,8 @@ class InventorCopilotApp(ctk.CTk):
             execute_drawing_callback=self.esegui_creazione_tavola,
             populate_titleblock_callback=self.esegui_compilazione_cartiglio,
             execute_exploded_callback=self.esegui_creazione_esploso,
-            open_balloon_editor_callback=self.apri_editor_pallinature
+            open_balloon_editor_callback=self.apri_editor_pallinature,
+            open_dwg_to_step_callback=self.apri_convertitore_dwg
         )
         self.drawing_view.pack(fill="both", expand=True)
 
@@ -339,6 +340,41 @@ class InventorCopilotApp(ctk.CTk):
                     self.stampa_log(f"[ERRORE - Pallinature] {res.get('errore')}")
             except Exception as e:
                 self.stampa_log(f"[ECCEZIONE Aggiornamento Pallinature] {e}")
+            finally:
+                pythoncom.CoUninitialize()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def apri_convertitore_dwg(self):
+        from ui.dialogs.dwg_to_step_dialog import DwgToStepDialog
+        DwgToStepDialog(self, on_start=self._esegui_conversione_dwg)
+
+    def _esegui_conversione_dwg(self, righe_selezionate, output_dir: str, layer_esclusi, chiudi_dopo: bool):
+        self.stampa_log(f"\n>>> AZIONE: Conversione DWG/DXF -> IPT/STEP su {len(righe_selezionate)} file...")
+
+        def _worker():
+            pythoncom.CoInitialize()
+            try:
+                from commands.dwg_to_step_commands import converti_cartella_dwg_batch
+                res = converti_cartella_dwg_batch(
+                    righe_file=righe_selezionate,
+                    output_dir=output_dir,
+                    layer_esclusi=layer_esclusi,
+                    chiudi_dopo=chiudi_dopo,
+                    test_mode=False,
+                )
+                for r in res.get("risultati", []):
+                    if r.get("successo"):
+                        self.stampa_log(f"  [OK] {r.get('dettagli')}")
+                    else:
+                        self.stampa_log(f"  [ERR] {r.get('codice')}: {r.get('errore')}")
+
+                if res.get("successo"):
+                    self.stampa_log(f"[OK - DWG → 3D/STEP]\n{res.get('dettagli')}")
+                else:
+                    self.stampa_log(f"[ERRORE - DWG → 3D/STEP] {res.get('errore')}")
+            except Exception as e:
+                self.stampa_log(f"[ECCEZIONE DWG → 3D/STEP] {e}")
             finally:
                 pythoncom.CoUninitialize()
 

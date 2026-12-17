@@ -3,7 +3,6 @@ ui/tabs/drawing_tab.py
 Scheda 'Messa in Tavola' per la gestione di disegni 2D (.idw / .dwg) da parti e assiemi.
 """
 
-import customtkinter as ctk
 from typing import Any, Callable, Dict, Optional
 import customtkinter as ctk
 from ui.dialogs.exploded_view_dialog import ExplodedViewDialog
@@ -18,6 +17,7 @@ class DrawingTab(ctk.CTkFrame):
         populate_titleblock_callback: Optional[Callable[[], None]] = None,
         execute_exploded_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         open_balloon_editor_callback: Optional[Callable[[], None]] = None,
+        open_dwg_to_step_callback: Optional[Callable[[], None]] = None,
     ):
         super().__init__(parent, fg_color="transparent")
 
@@ -26,6 +26,7 @@ class DrawingTab(ctk.CTkFrame):
         self.populate_titleblock_callback = populate_titleblock_callback
         self.execute_exploded_callback = execute_exploded_callback
         self.open_balloon_editor_callback = open_balloon_editor_callback
+        self.open_dwg_to_step_callback = open_dwg_to_step_callback
 
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
@@ -109,7 +110,18 @@ class DrawingTab(ctk.CTkFrame):
             hover_color="#0369a1",
             command=self.apri_editor_pallinature_click
         )
-        self.btn_editor_pallini.pack(fill="x")
+        self.btn_editor_pallini.pack(fill="x", pady=(0, 6))
+
+        self.btn_dwg_to_step = ctk.CTkButton(
+            self.btn_box,
+            text="📦 Converti DWG → 3D / STEP",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            height=32,
+            fg_color="#d97706",
+            hover_color="#b45309",
+            command=self.apri_convertitore_dwg_click
+        )
+        self.btn_dwg_to_step.pack(fill="x")
 
         # 2. Informazioni & Dettagli Operativi
         self.info_frame = ctk.CTkFrame(self, corner_radius=12, fg_color="#1e1e2d")
@@ -163,6 +175,10 @@ class DrawingTab(ctk.CTkFrame):
     def apri_editor_pallinature_click(self):
         if self.open_balloon_editor_callback:
             self.open_balloon_editor_callback()
+
+    def apri_convertitore_dwg_click(self):
+        if self.open_dwg_to_step_callback:
+            self.open_dwg_to_step_callback()
 
     def compila_cartiglio_click(self):
         if self.populate_titleblock_callback:

@@ -69,6 +69,9 @@ ROUTING_COMANDI = [
     # Sweep
     (r'(?:sweep|estrusione\s+lungo|guida)', "sweep_path"),
 
+    # Conversione DWG/DXF -> IPT/STEP (DEVE precedere drawing_create_from_active)
+    (r'(?:dwg\s*(?:to|in|a)\s*step|converti\s*dwg|importa\s*dwg|da\s*dwg)', "dwg_to_step"),
+
     # Drawing Esploso (DEVE precedere drawing_create_from_active)
     (r'(?:esplos[oi]|catalogo\s*ricambi|ricambi|distinta\s*esplos)', "drawing_exploded_view"),
 
