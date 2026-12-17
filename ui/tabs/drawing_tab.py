@@ -18,6 +18,7 @@ class DrawingTab(ctk.CTkFrame):
         execute_exploded_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         open_balloon_editor_callback: Optional[Callable[[], None]] = None,
         open_dwg_to_step_callback: Optional[Callable[[], None]] = None,
+        export_active_step_callback: Optional[Callable[[], None]] = None,
     ):
         super().__init__(parent, fg_color="transparent")
 
@@ -27,6 +28,7 @@ class DrawingTab(ctk.CTkFrame):
         self.execute_exploded_callback = execute_exploded_callback
         self.open_balloon_editor_callback = open_balloon_editor_callback
         self.open_dwg_to_step_callback = open_dwg_to_step_callback
+        self.export_active_step_callback = export_active_step_callback
 
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
@@ -121,7 +123,18 @@ class DrawingTab(ctk.CTkFrame):
             hover_color="#b45309",
             command=self.apri_convertitore_dwg_click
         )
-        self.btn_dwg_to_step.pack(fill="x")
+        self.btn_dwg_to_step.pack(fill="x", pady=(0, 6))
+
+        self.btn_export_step = ctk.CTkButton(
+            self.btn_box,
+            text="📤 Esporta STEP Attivo",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            height=32,
+            fg_color="#0f766e",
+            hover_color="#115e59",
+            command=self.esporta_step_attivo_click
+        )
+        self.btn_export_step.pack(fill="x")
 
         # 2. Informazioni & Dettagli Operativi
         self.info_frame = ctk.CTkFrame(self, corner_radius=12, fg_color="#1e1e2d")
@@ -179,6 +192,10 @@ class DrawingTab(ctk.CTkFrame):
     def apri_convertitore_dwg_click(self):
         if self.open_dwg_to_step_callback:
             self.open_dwg_to_step_callback()
+
+    def esporta_step_attivo_click(self):
+        if self.export_active_step_callback:
+            self.export_active_step_callback()
 
     def compila_cartiglio_click(self):
         if self.populate_titleblock_callback:

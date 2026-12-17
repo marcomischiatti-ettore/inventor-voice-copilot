@@ -118,7 +118,8 @@ class InventorCopilotApp(ctk.CTk):
             populate_titleblock_callback=self.esegui_compilazione_cartiglio,
             execute_exploded_callback=self.esegui_creazione_esploso,
             open_balloon_editor_callback=self.apri_editor_pallinature,
-            open_dwg_to_step_callback=self.apri_convertitore_dwg
+            open_dwg_to_step_callback=self.apri_convertitore_dwg,
+            export_active_step_callback=self.esegui_export_step_attivo
         )
         self.drawing_view.pack(fill="both", expand=True)
 
@@ -375,6 +376,25 @@ class InventorCopilotApp(ctk.CTk):
                     self.stampa_log(f"[ERRORE - DWG → 3D/STEP] {res.get('errore')}")
             except Exception as e:
                 self.stampa_log(f"[ECCEZIONE DWG → 3D/STEP] {e}")
+            finally:
+                pythoncom.CoUninitialize()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def esegui_export_step_attivo(self):
+        self.stampa_log("\n>>> AZIONE: Esportazione STEP del modello 3D attivo in Inventor...")
+
+        def _worker():
+            pythoncom.CoInitialize()
+            try:
+                from commands.dwg_to_step_commands import esporta_step_documento_attivo
+                res = esporta_step_documento_attivo(test_mode=False)
+                if res.get("successo"):
+                    self.stampa_log(f"[OK - Esporta STEP]\n{res.get('dettagli')}")
+                else:
+                    self.stampa_log(f"[ERRORE - Esporta STEP] {res.get('errore')}")
+            except Exception as e:
+                self.stampa_log(f"[ECCEZIONE Esporta STEP] {e}")
             finally:
                 pythoncom.CoUninitialize()
 

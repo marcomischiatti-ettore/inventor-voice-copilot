@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from commands.drawing_commands import (
     get_inventor_app_safe,
+    kAssemblyDocumentObject,
     kPartDocumentObject,
 )
 
@@ -204,6 +205,22 @@ def _esegui_import_nello_schizzo(inv_app, part_doc, o_sk, file_path: str, unita:
             pass
 
 
+def _conta_contorni_esterni(profile) -> int:
+    """Conta quanti ProfilePath indipendenti aggiungono materiale (contorni esterni chiusi)."""
+    esterni = 0
+    try:
+        for i in range(1, profile.Count + 1):
+            path = profile.Item(i)
+            try:
+                if getattr(path, "AddsMaterial", True):
+                    esterni += 1
+            except Exception:
+                esterni += 1
+    except Exception:
+        pass
+    return esterni
+
+
 def importa_dwg_in_parte_e_step(
     dwg_path: str,
     spessore_mm: Optional[float] = 10.0,
@@ -213,12 +230,15 @@ def importa_dwg_in_parte_e_step(
     output_dir: Optional[str] = None,
     esporta_step_file: bool = True,
     chiudi_dopo: bool = False,
+    forza_multivista: bool = False,
     test_mode: bool = False,
 ) -> Dict[str, Any]:
     """
-    Importa un file .dwg/.dxf nello schizzo XY di una nuova parte (.ipt),
-    tenta l'estrusione allo spessore indicato e salva .ipt + .step.
-    In caso di profilo aperto o tavola multi-vista, salva comunque il .ipt con lo schizzo.
+    Importa un file .dwg/.dxf nello schizzo XY di una nuova parte (.ipt).
+    Se `modalita == "estrudi"`, verifica prima il numero di contorni esterni chiusi:
+    - 1 solo contorno esterno -> estrude allo spessore ed esporta .ipt + .step.
+    - Più contorni esterni (tavola multi-vista, es. 14308A) -> salva lo schizzo pulito nel .ipt
+      senza estrudere tutto il foglio (a meno che `forza_multivista=True`).
     """
     codice = _nome_file_sicuro(os.path.splitext(os.path.basename(dwg_path))[0], 80)
     target_dir = output_dir or os.path.join(os.path.dirname(dwg_path) or os.getcwd(), "OUT_3D_STEP")
@@ -234,6 +254,7 @@ def importa_dwg_in_parte_e_step(
             "dwg_path": dwg_path,
             "ipt_path": ipt_path,
             "step_path": step_path if stato == "estruso_step" else "",
+            "forza_multivista": forza_multivista,
             "dettagli": (
                 f"Simulazione conversione DWG -> 3D completata per '{codice}': "
                 f"stato={stato}, spessore={spessore_mm} mm, unità={unita}"
@@ -276,15 +297,23 @@ def importa_dwg_in_parte_e_step(
         if modalita == "estrudi" and spessore_mm and float(spessore_mm) > 0:
             try:
                 profile = o_sk.Profiles.AddForSolid()
-                dist_cm = float(spessore_mm) / 10.0
-                extrudes = comp_def.Features.ExtrudeFeatures
-                try:
-                    extrudes.AddByDistanceExtent(profile, dist_cm, kPositiveExtentDirection, kJoinOperation)
-                except Exception:
-                    ext_def = extrudes.CreateExtrudeDefinition(profile, kJoinOperation)
-                    ext_def.SetDistanceExtent(dist_cm, kPositiveExtentDirection)
-                    extrudes.Add(ext_def)
-                stato = "estruso"
+                outer_loops = _conta_contorni_esterni(profile)
+                if outer_loops > 1 and not forza_multivista:
+                    stato = "solo_schizzo_multivista"
+                    avviso = (
+                        f"DWG multi-vista ({outer_loops} contorni esterni): estrusione automatica saltata. "
+                        "Seleziona in Inventor solo il profilo della vista desiderata ed estrudi/rivoluziona."
+                    )
+                else:
+                    dist_cm = float(spessore_mm) / 10.0
+                    extrudes = comp_def.Features.ExtrudeFeatures
+                    try:
+                        extrudes.AddByDistanceExtent(profile, dist_cm, kPositiveExtentDirection, kJoinOperation)
+                    except Exception:
+                        ext_def = extrudes.CreateExtrudeDefinition(profile, kJoinOperation)
+                        ext_def.SetDistanceExtent(dist_cm, kPositiveExtentDirection)
+                        extrudes.Add(ext_def)
+                    stato = "estruso"
             except Exception as ex_extr:
                 stato = "solo_schizzo_fallback"
                 avviso = f"Profilo non estruso automaticamente (tavola multi-vista o contorno aperto): {ex_extr}"
@@ -396,3 +425,61 @@ def converti_cartella_dwg_batch(
         "dettagli": dettagli,
         "errore": None if errori < totale or totale == 0 else "Tutti i file hanno riportato errori.",
     }
+
+
+def esporta_step_documento_attivo(
+    output_dir: Optional[str] = None,
+    test_mode: bool = False,
+) -> Dict[str, Any]:
+    """
+    Esporta in formato STEP (.step) la parte (.ipt) o l'assieme (.iam) attualmente attivo in Inventor,
+    salvandolo nella stessa cartella del documento o in `output_dir`.
+    """
+    if test_mode:
+        target = output_dir or os.getcwd()
+        step_sim = os.path.join(target, "Parte_Attiva_Simulata.step")
+        return {
+            "successo": True,
+            "step_path": step_sim,
+            "dettagli": f"Simulazione export STEP completata: {step_sim}",
+            "errore": None,
+        }
+
+    inv_app = get_inventor_app_safe()
+    if not inv_app:
+        return {"successo": False, "errore": "Impossibile connettersi ad Autodesk Inventor."}
+
+    doc = None
+    try:
+        active_doc = inv_app.ActiveDocument
+        if active_doc and active_doc.DocumentType in (kPartDocumentObject, kAssemblyDocumentObject):
+            doc = active_doc
+    except Exception:
+        pass
+
+    if doc is None:
+        return {
+            "successo": False,
+            "errore": "Nessuna parte (.ipt) o assieme (.iam) attivo in Inventor!",
+        }
+
+    full_name = getattr(doc, "FullFileName", "") or ""
+    disp_name = getattr(doc, "DisplayName", "Modello")
+    codice = _nome_file_sicuro(os.path.splitext(os.path.basename(full_name or disp_name))[0], 80)
+    target_dir = output_dir or (os.path.dirname(full_name) if full_name else os.getcwd())
+    step_path = os.path.join(target_dir, f"{codice}.step")
+
+    try:
+        doc.Save()
+    except Exception:
+        pass
+
+    if esporta_step(inv_app, doc, step_path):
+        return {
+            "successo": True,
+            "step_path": step_path,
+            "dettagli": f"STEP esportato con successo: {step_path}",
+            "errore": None,
+        }
+
+    return {"successo": False, "errore": f"Errore durante l'esportazione STEP in {step_path}"}

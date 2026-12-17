@@ -57,7 +57,7 @@ class DwgToStepDialog(ctk.CTkToplevel):
 
         ctk.CTkLabel(
             self.main_frame,
-            text="Scansiona i disegni 2D (es. Greenmix GM), filtra i layer di quota/cartiglio, estrude i profili chiusi ed esporta .step",
+            text="Importa i disegni 2D filtrando quote/cartiglio. I DWG multi-vista vengono salvati come schizzo pulito (.ipt) per selezionare in sicurezza la vista in Inventor.",
             font=ctk.CTkFont(size=12),
             text_color="#94a3b8",
         ).pack(pady=(0, 10))
@@ -125,12 +125,12 @@ class DwgToStepDialog(ctk.CTkToplevel):
 
         self.opt_def_mod = ctk.CTkOptionMenu(
             quick_bar,
-            values=["Estrudi + STEP", "Solo Schizzo"],
+            values=["Solo Schizzo", "Estrudi + STEP"],
             width=140,
             height=28,
             fg_color="#334155",
         )
-        self.opt_def_mod.set("Estrudi + STEP")
+        self.opt_def_mod.set("Solo Schizzo")
         self.opt_def_mod.pack(side="left", padx=6, pady=6)
 
         ctk.CTkButton(quick_bar, text="Applica a tutti", width=110, height=28, fg_color="#2563eb", command=self._applica_a_tutti).pack(
@@ -297,12 +297,13 @@ class DwgToStepDialog(ctk.CTkToplevel):
 
             opt_mod = ctk.CTkOptionMenu(
                 row_fr,
-                values=["Estrudi + STEP", "Solo Schizzo"],
+                values=["Solo Schizzo", "Estrudi + STEP"],
                 width=150,
                 height=26,
                 fg_color="#334155",
             )
-            opt_mod.set(mod_def)
+            ext = os.path.splitext(item.get("filename", ""))[1].lower()
+            opt_mod.set("Estrudi + STEP" if ext == ".dxf" else "Solo Schizzo")
             opt_mod.grid(row=0, column=5, padx=6, pady=4, sticky="w")
 
             self.row_controls.append({
